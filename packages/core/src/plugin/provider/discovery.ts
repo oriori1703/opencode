@@ -36,7 +36,7 @@ export interface Listed {
   readonly upstream?: string
   /** Other model names the gateway says its target goes by, for finding it on models.dev. */
   readonly targets?: readonly string[]
-  /** From a plain list that reports no capabilities, such as LiteLLM's `/v1/models` fallback. */
+  /** Reports no capabilities, as LiteLLM's `/v1/models` fallback and a model group it knows nothing about do. */
   readonly plain?: boolean
   readonly chat?: boolean
   readonly context?: number
@@ -153,6 +153,19 @@ const Deployment = Schema.Struct({
   ),
 })
 const decodeDeployment = Schema.decodeUnknownOption(Deployment)
+const ModelGroup = Schema.Struct({
+  model_group: Schema.NonEmptyString,
+  mode: Schema.optional(Schema.NullOr(Schema.String)),
+  max_input_tokens: Count,
+  max_output_tokens: Count,
+  supports_function_calling: Supports,
+  supports_vision: Supports,
+  supports_reasoning: Supports,
+  supported_reasoning_efforts: Schema.optional(Schema.NullOr(Schema.Array(Schema.String))),
+  input_cost_per_token: Count,
+  output_cost_per_token: Count,
+})
+const decodeModelGroup = Schema.decodeUnknownOption(ModelGroup)
 const decodeLiteLLMListed = Schema.decodeUnknownOption(
   Schema.Struct({
     id: Schema.NonEmptyString,
@@ -472,8 +485,9 @@ export function fetchModels(
         })),
       ),
     )
+  const path = target.baseURL.pathname.replace(/\/+$/, "")
   // A key limited to inference routes can't read model info, but its plain list still names what it can call.
-  const listed = get(`${target.baseURL.origin}${target.baseURL.pathname.replace(/\/+$/, "")}/models`, LiteLLMList).pipe(
+  const listed = get(`${target.baseURL.origin}${path}/models`, LiteLLMList).pipe(
     Effect.map((response) =>
       response.data
         .flatMap((raw) => Option.toArray(decodeLiteLLMListed(raw)))
@@ -492,11 +506,25 @@ export function fetchModels(
         }),
     ),
   )
+  // A list that can't be read, or isn't the one asked for, answers nothing, so the next one is asked.
+  const unreadable = Effect.catchIf(
+    (error: unknown) => !SharedCache.transient(error),
+    () => Effect.succeed(undefined),
+  )
+  // Model info shows each deployment's parameters, so a proxy that shares its keys often keeps it from them. The model
+  // group info is LiteLLM's list for end users, and still says what each model takes.
+  const groups = get(`${target.baseURL.origin}${path.replace(/\/v1$/, "")}/model_group/info`, LiteLLMList).pipe(
+    Effect.map((response) => {
+      const groups = response.data.flatMap((raw) => Option.toArray(decodeModelGroup(raw)))
+      return groups.length === 0 ? undefined : groups.map(modelGroup)
+    }),
+    unreadable,
+  )
   return get(url, LiteLLMList).pipe(
     Effect.flatMap((response) => {
       const deployments = response.data.flatMap((raw) => Option.toArray(decodeDeployment(raw)))
       // A gateway in front of the proxy may answer every path with a plain list.
-      if (deployments.length === 0 && response.data.length > 0) return listed
+      if (deployments.length === 0 && response.data.length > 0) return Effect.succeed(undefined)
       const grouped = litellm(deployments)
       return Effect.tap(Effect.succeed(grouped), (kept) => {
         const known = new Set(kept.filter((item) => item.chat !== false).map((item) => item.id))
@@ -514,10 +542,9 @@ export function fetchModels(
             })
       })
     }),
-    Effect.catchIf(
-      (error) => !SharedCache.transient(error),
-      () => listed,
-    ),
+    unreadable,
+    Effect.flatMap((models) => (models ? Effect.succeed(models) : groups)),
+    Effect.flatMap((models) => (models ? Effect.succeed(models) : listed)),
   )
 }
 
@@ -651,6 +678,31 @@ function litellm(deployments: readonly (typeof Deployment.Type)[]) {
         : {}),
     }
   })
+}
+
+// LiteLLM has already merged a model group's deployments, its own way: the largest limits and prices among them, and a
+// feature any of them has. Its `supports_*` are false both when no deployment has the feature and when nobody said, so
+// only true is taken as its word. An empty list of efforts is the same: a model LiteLLM knows but has no reasoning
+// flag for gets one too.
+function modelGroup(item: typeof ModelGroup.Type): Listed {
+  const efforts = [...new Set((item.supported_reasoning_efforts ?? []).filter((effort) => effort !== "default"))]
+  const input = typeof item.input_cost_per_token === "number" ? perToken(item.input_cost_per_token) : undefined
+  const output = typeof item.output_cost_per_token === "number" ? perToken(item.output_cost_per_token) : undefined
+  return {
+    id: item.model_group,
+    ...(item.supports_function_calling || item.supports_vision ? {} : { plain: true }),
+    ...(item.mode ? { chat: chatModes.has(item.mode) } : {}),
+    ...positive("context", item.max_input_tokens),
+    ...positive("output", item.max_output_tokens),
+    ...(item.supports_vision ? { modalities: ["text" as const, "image" as const] } : {}),
+    ...(item.supports_function_calling ? { tools: true } : {}),
+    ...(item.supports_reasoning ? { reasoning: true } : {}),
+    ...(efforts.length > 0 ? { efforts } : {}),
+    // It reports no cache prices, so cached tokens are priced as input.
+    ...(input !== undefined && output !== undefined
+      ? { cost: { input, output, cache: { read: input, write: input } } }
+      : {}),
+  }
 }
 
 function modalities(inputs: readonly string[]) {

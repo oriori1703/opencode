@@ -980,7 +980,7 @@ the gateway answers. Without `path`, the list is read next to the base URL, here
 | --- | --- | --- |
 | `openai` | Model IDs from an OpenAI-style list, following `has_more` and `last_id`. | The base URL's path and `/models` |
 | `openrouter` | Also context and output limits, input modalities, tool and reasoning support, and prices, as OpenRouter and Bifrost list them. | The base URL's path and `/models` |
-| `litellm` | LiteLLM's model info, or its plain list when the key can't read model info. | The base URL's path without `/v1`, and `/v1/model/info` |
+| `litellm` | LiteLLM's model info. When the key can't read it, the model group info at `/model_group/info`, then the plain list. | The base URL's path without `/v1`, and `/v1/model/info` |
 
 `path` is the URL path on the base URL's host, not appended to the base URL. It can't point at another host. With
 `"baseURL": "https://gw.example.com/openai/v1"`:
@@ -1074,10 +1074,17 @@ OpenCode reads the proxy's `/v1/model/info` and adds its chat models with their 
 image and PDF input, reasoning efforts, and prices. Embedding, image, audio and other non-chat models are left out. What
 LiteLLM doesn't report comes from the same model on models.dev, looked up by the model's exposed or upstream ID, without
 copying models.dev's prices. Tools and images stay off only when neither describes the model. Claude models get Anthropic
-prompt-cache breakpoints. When a model name has several deployments, OpenCode uses the smallest limits among them. A key
-that may not read model info falls back to `/v1/models`, which gives limits but no capabilities, so models you list under
-`models` keep their own. Without a cache price, cached tokens are priced as input. The list refreshes every 10 minutes and
-when the key or config changes, and the last list stays during an outage.
+prompt-cache breakpoints. When a model name has several deployments, OpenCode uses the smallest limits among them. Without
+a cache price, cached tokens are priced as input. The list refreshes every 10 minutes and when the key or config
+changes, and the last list stays during an outage.
+
+Model info shows each deployment's parameters, so a proxy that shares keys may limit them to inference routes. For such
+a key OpenCode reads `/model_group/info` instead, LiteLLM's list for end users: each model name's limits, tool calling,
+image input, reasoning efforts and prices. LiteLLM merges the deployments itself there, with the largest limits and
+prices among them and a capability any of them has. It answers `false`, or no efforts, for what nobody set as well, so
+only `true` and a non-empty list of efforts count, and the rest comes from models.dev. When the key can't read that
+either, the plain `/v1/models` gives limits but no capabilities. Models you list under `models` keep their own
+capabilities when LiteLLM reports none.
 
 Reasoning efforts come from the model's metadata. When the model's deployments declare `reasoning_effort_levels`,
 OpenCode offers exactly those, in order, and they win over models.dev, so a proxy advertising `off`, `low`, `high`,
@@ -1091,6 +1098,8 @@ OpenCode offers exactly those, in order, and they win over models.dev, so a prox
 - The model takes `default_reasoning_effort` as its default effort only when every deployment names the same effort
   among the offered variants, models.dev's and the generic ladder included. The per-deployment `reasoning_effort` in
   `litellm_params` is not part of this endpoint's answer.
+- From `/model_group/info`, a model's `supported_reasoning_efforts` are offered the same way, unless the list is
+  empty. It names no default effort.
 - A selected variant, or `settings.reasoningEffort` under the model in config, overrides that default.
 - The separate `reasoning_modes` metadata is a different dimension and never becomes an effort choice.
 

@@ -205,14 +205,22 @@ fixed in Core; see open questions 1 and 4.
 | ------------ | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------------------------------------------- |
 | `openai`     | `{baseURL path}/models`                                                             | `data[].id` only. Everything else comes from models.dev or defaults.                                                                                                                  | `has_more` + `last_id` | In-house proxies, Kong routes, Portkey, vLLM, most others |
 | `openrouter` | `{baseURL path}/models`                                                             | `id`, `context_length`, `max_input_tokens`, `max_output_tokens`, `architecture.input_modalities` / `output_modalities`, `supported_parameters`, `pricing` (USD per token, as strings) | `next_page_token`      | OpenRouter-shaped lists: Bifrost, OpenRouter              |
-| `litellm`    | `{baseURL path without /v1}/v1/model/info`, falling back to `{baseURL path}/models` | `model_name`, `model_info.mode`, limits, `supports_function_calling` / `_vision` / `_pdf_input` / `_reasoning`, per-token prices. Deployments sharing a name are grouped.             | None                   | LiteLLM                                                   |
+| `litellm`    | `{baseURL path without /v1}/v1/model/info`, then the fallbacks in the bullets below | `model_name`, `model_info.mode`, limits, `supports_function_calling` / `_vision` / `_pdf_input` / `_reasoning`, per-token prices. Deployments sharing a name are grouped.             | None                   | LiteLLM                                                   |
 
 - A response is accepted when `data` is an array. Entries without a non-empty string `id` are skipped, duplicates
   collapsed. A body that isn't a list fails the load (Kong's catch-all routes answer some paths with HTML).
 - Decoders ignore fields they don't know and treat a missing field as unknown, never as `false`.
 - Paging stops after 50 pages or a page that adds nothing.
-- `litellm` falls back to the plain list on a non-transient failure, as the LiteLLM plugin does: keys limited to
-  inference routes can't read model info.
+- `litellm` falls back on a non-transient failure, as the LiteLLM plugin does: keys limited to inference routes can't
+  read model info, which shows each deployment's parameters. It reads `{baseURL path without /v1}/model_group/info`
+  next, LiteLLM's list for end users: `model_group`, `mode`, limits, `supports_function_calling` / `_vision` /
+  `_reasoning`, `supported_reasoning_efforts` and per-token prices, already merged per model name by LiteLLM (the
+  largest limits and prices among the deployments, and a feature any of them has). Then the plain list at
+  `{baseURL path}/models`, when the model group info fails too or lists nothing. Each is asked once; a transient
+  failure of any fails the load, so the last list stays.
+- LiteLLM answers `false` for a model group's `supports_*`, and an empty `supported_reasoning_efforts`, both when no
+  deployment has the feature and when nobody set it. So only `true` and a non-empty list are read, and the rest is
+  unknown.
 - The decoders are the existing ones moved into Core: LiteLLM's `group`, Bifrost's `Listed` and paging, #57161's
   modality reading.
 - Candidates for later: `anthropic` (`display_name`, `has_more`; #58122), `portkey` (`total` + `offset` paging, `slug`

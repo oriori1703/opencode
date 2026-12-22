@@ -494,6 +494,249 @@ describe("GatewayDiscoveryPlugin", () => {
     }),
   )
 
+  it.effect("reads LiteLLM's model group info when the key can't read model info", () =>
+    Effect.gen(function* () {
+      const acmeGateway = yield* gateway
+      acmeGateway.state.replies.set("/v1/model/info", { status: 404, body: {} })
+      acmeGateway.state.replies.set("/model_group/info", {
+        status: 200,
+        body: {
+          data: [
+            {
+              model_group: "glm",
+              providers: ["openai"],
+              mode: "chat",
+              max_input_tokens: 200_000,
+              max_output_tokens: 64_000,
+              input_cost_per_token: 0.000001,
+              output_cost_per_token: 0.000004,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supported_reasoning_efforts: ["low", "high", "max"],
+            },
+            { model_group: "embedder", providers: ["openai"], mode: "embedding" },
+          ],
+        },
+      })
+      yield* configure({ providers: { "acme-ai": acme(acmeGateway.origin, { discovery: { format: "litellm" } }) } })
+      yield* catalog()
+      yield* install()
+
+      const glm = yield* discovered("glm")
+      expect(glm).toMatchObject({
+        capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+        limit: { context: 200_000, output: 64_000 },
+        // The model group info has no cache prices, so cached tokens are priced as input.
+        cost: [{ input: 1, output: 4, cache: { read: 1, write: 1 } }],
+      })
+      expect(glm?.variants).toEqual(
+        ["low", "high", "max"].map((effort) => ({
+          id: Model.VariantID.make(effort),
+          settings: { reasoningEffort: effort },
+        })),
+      )
+      expect(yield* modelIDs).toEqual(["glm"])
+      expect(acmeGateway.state.requests.map((request) => request.url.pathname)).toEqual([
+        "/v1/model/info",
+        "/model_group/info",
+      ])
+    }),
+  )
+
+  it.effect("takes only true as a LiteLLM model group's word on what the model supports", () =>
+    Effect.gen(function* () {
+      const acmeGateway = yield* gateway
+      // A model group answers false, and no efforts, both for what no deployment supports and for what nobody set.
+      const group = (id: string, efforts: readonly string[] | null) => ({
+        model_group: id,
+        providers: ["openai"],
+        mode: "chat",
+        max_input_tokens: null,
+        max_output_tokens: null,
+        input_cost_per_token: null,
+        output_cost_per_token: null,
+        supports_vision: false,
+        supports_function_calling: false,
+        supports_reasoning: false,
+        supported_reasoning_efforts: efforts,
+      })
+      acmeGateway.state.replies.set("/v1/model/info", { status: 403, body: { error: { message: "not allowed" } } })
+      acmeGateway.state.replies.set("/model_group/info", {
+        status: 200,
+        body: { data: [group("chat", null), group("openai/gpt-6-astra", null), group("deepseek/deepseek-v4-pro", [])] },
+      })
+      yield* configure({ providers: { "acme-ai": acme(acmeGateway.origin, { discovery: { format: "litellm" } }) } })
+      yield* catalog()
+      yield* install()
+
+      // Nobody describes it, so tools stay on and only text goes in.
+      expect(yield* discovered("chat")).toMatchObject({
+        capabilities: { tools: true, input: ["text"], output: ["text"] },
+        variants: [],
+        cost: [],
+      })
+      // models.dev describes it, and false doesn't overrule that.
+      const astra = yield* discovered("openai/gpt-6-astra")
+      expect(astra).toMatchObject({
+        capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+        limit: { context: 1_050_000, input: 922_000, output: 128_000 },
+      })
+      expect(astra?.variants.map((variant): string => variant.id)).toEqual(["low", "high"])
+      expect((yield* discovered("deepseek/deepseek-v4-pro"))?.variants.map((variant): string => variant.id)).toEqual([
+        "none",
+        "low",
+        "high",
+        "max",
+      ])
+    }),
+  )
+
+  it.effect("reads LiteLLM's plain list when the key can read neither model info nor model group info", () =>
+    Effect.gen(function* () {
+      const acmeGateway = yield* gateway
+      const litellm = (scope: string) => ({
+        providers: {
+          "acme-ai": acme(acmeGateway.origin, { discovery: { format: "litellm" }, headers: { "x-key-scope": scope } }),
+        },
+      })
+      acmeGateway.state.replies.set("/v1/model/info", { status: 403, body: { error: { message: "not allowed" } } })
+      acmeGateway.state.replies.set("/model_group/info", { status: 404, body: {} })
+      acmeGateway.state.replies.set("/v1/models", {
+        status: 200,
+        body: { data: [{ id: "glm", max_input_tokens: 128_000 }] },
+      })
+      yield* configure(litellm("inference"))
+      yield* install()
+
+      expect(yield* discovered("glm")).toMatchObject({
+        capabilities: { tools: true, input: ["text"] },
+        limit: { context: 128_000 },
+      })
+      expect(acmeGateway.state.requests.map((request) => request.url.pathname)).toEqual([
+        "/v1/model/info",
+        "/model_group/info",
+        "/v1/models",
+      ])
+
+      // A gateway in front of the proxy may answer every path with a plain list.
+      for (const path of ["/v1/model/info", "/model_group/info", "/v1/models"])
+        acmeGateway.state.replies.set(path, { status: 200, body: { data: [{ id: "chat" }] } })
+      yield* reconfigure(litellm("all"))
+      expect(yield* eventually(modelIDs, (ids) => ids.includes("chat"))).toEqual(["chat"])
+      expect(acmeGateway.state.requests.slice(3).map((request) => request.url.pathname)).toEqual([
+        "/v1/model/info",
+        "/model_group/info",
+        "/v1/models",
+      ])
+    }),
+  )
+
+  it.effect("reads LiteLLM's model group info next to a base URL with a path prefix", () =>
+    Effect.gen(function* () {
+      const acmeGateway = yield* gateway
+      acmeGateway.state.replies.set("/proxy/model_group/info", {
+        status: 200,
+        body: { data: [{ model_group: "glm", providers: ["openai"], mode: "chat" }] },
+      })
+      yield* configure({
+        providers: {
+          "acme-ai": acme(acmeGateway.origin, {
+            settings: { baseURL: `${acmeGateway.origin}/proxy/v1/` },
+            discovery: { format: "litellm" },
+          }),
+        },
+      })
+      yield* install()
+
+      yield* discovered("glm")
+      expect(acmeGateway.state.requests.map((request) => request.url.pathname)).toEqual([
+        "/proxy/v1/model/info",
+        "/proxy/model_group/info",
+      ])
+    }),
+  )
+
+  it.effect("keeps the last list while LiteLLM's model group info is unavailable", () =>
+    Effect.gen(function* () {
+      const acmeGateway = yield* gateway
+      acmeGateway.state.replies.set("/model_group/info", {
+        status: 200,
+        body: { data: [{ model_group: "glm", providers: ["openai"], mode: "chat" }] },
+      })
+      yield* configure({ providers: { "acme-ai": acme(acmeGateway.origin, { discovery: { format: "litellm" } }) } })
+      yield* install()
+      yield* discovered("glm")
+
+      acmeGateway.state.replies.set("/model_group/info", { status: 503, body: { error: { message: "unavailable" } } })
+      const sent = acmeGateway.state.requests.length
+      yield* TestClock.adjust("10 minutes")
+      // The shared cache retries a 503 three times before keeping its last good value.
+      yield* advance(() => acmeGateway.state.requests.length - sent >= 8)
+      yield* drain
+      // The plain list would name other models, without what the model group info says about them.
+      expect(acmeGateway.state.requests.slice(sent).map((request) => request.url.pathname)).not.toContain("/v1/models")
+      expect(yield* modelIDs).toEqual(["glm"])
+    }),
+  )
+
+  it.effect("never asks another host for LiteLLM's model group info", () =>
+    Effect.gen(function* () {
+      const urls: string[] = []
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          urls.push(request.url)
+          return HttpClientResponse.fromWeb(request, Response.json({}, { status: 404 }))
+        }),
+      )
+      // A host named like the version path that the model group info sits outside of.
+      yield* configure({
+        providers: {
+          "acme-ai": acme("https://v1", { settings: { baseURL: "https://v1" }, discovery: { format: "litellm" } }),
+        },
+      })
+      yield* install().pipe(Effect.provideService(HttpClient.HttpClient, http))
+      yield* drain
+
+      expect(urls).toEqual(["https://v1/v1/model/info", "https://v1/model_group/info", "https://v1/models"])
+    }),
+  )
+
+  it.effect("asks for a new key when LiteLLM refuses it on every list", () =>
+    Effect.gen(function* () {
+      const acmeGateway = yield* gateway
+      const credentials = yield* Credential.Service
+      const integrations = yield* Integration.Service
+      for (const path of ["/v1/model/info", "/model_group/info"])
+        acmeGateway.state.replies.set(path, { status: 401, body: { error: { message: "invalid key" } } })
+      acmeGateway.state.replies.set("/v1/models", { status: 403, body: { error: { message: "invalid key" } } })
+      yield* configure({
+        providers: {
+          "acme-ai": acme(acmeGateway.origin, { discovery: { format: "litellm" }, models: { pinned: {} } }),
+        },
+      })
+      yield* credentials.create({
+        integrationID: Integration.ID.make("acme-ai"),
+        value: Credential.Key.make({ type: "key", key: "sk-revoked" }),
+      })
+      yield* install()
+
+      const integration = yield* eventually(integrations.get(Integration.ID.make("acme-ai")), (value) =>
+        Boolean(value?.connections.some((connection) => "status" in connection && connection.status !== undefined)),
+      )
+      expect(integration?.connections[0]).toMatchObject({
+        status: { status: "needs_auth", message: "The gateway refused to list models (HTTP 403)" },
+      })
+      // The plain list is asked last, once, and its refusal is the one that counts.
+      expect(acmeGateway.state.requests.map((request) => request.url.pathname)).toEqual([
+        "/v1/model/info",
+        "/model_group/info",
+        "/v1/models",
+      ])
+      expect(yield* modelIDs).toEqual(["pinned"])
+    }),
+  )
+
   it.effect("refreshes models ten minutes after each response", () =>
     Effect.gen(function* () {
       let requests = 0

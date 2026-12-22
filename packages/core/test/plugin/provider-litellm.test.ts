@@ -42,6 +42,7 @@ const proxy = Effect.acquireRelease(
     const state = {
       info: captured.model_info as unknown,
       infoStatus: 200,
+      groups: undefined as unknown,
       keys: ["sk-key", "corp-token"],
       refusal: undefined as string | undefined,
       challenge: "",
@@ -119,6 +120,7 @@ const proxy = Effect.acquireRelease(
         if (!authorized) return Response.json({ error: { message: "No api key passed in." } }, { status: 401 })
         if (url.pathname === "/team/info") return Response.json({ team_info: { team_alias: "Payments" } })
         if (url.pathname === "/v1/model/info") return Response.json(state.info, { status: state.infoStatus })
+        if (url.pathname === "/model_group/info" && state.groups) return Response.json(state.groups)
         if (url.pathname === "/v1/models") return Response.json(captured.models)
         return new Response(null, { status: 404 })
       },
@@ -383,6 +385,70 @@ describe("LiteLLMPlugin", () => {
         expect((yield* models.get(providerID, Model.ID.make("claude-sonnet")))?.capabilities).toEqual(
           Model.Capabilities.default(),
         )
+      }),
+    ),
+  )
+
+  it.effect("reads the model group info when the key can't read model info", () =>
+    withEnv(unset, () =>
+      Effect.gen(function* () {
+        const litellm = yield* proxy
+        const models = yield* Model.Service
+        // A model group answers false for what no deployment supports and for what nobody set.
+        const group = (id: string, patch: Record<string, unknown> = {}) => ({
+          model_group: id,
+          providers: ["openai"],
+          mode: "chat",
+          max_input_tokens: null,
+          max_output_tokens: null,
+          supports_vision: false,
+          supports_function_calling: false,
+          supports_reasoning: false,
+          supported_reasoning_efforts: null,
+          ...patch,
+        })
+        litellm.state.infoStatus = 401
+        litellm.state.info = { error: { message: "key not allowed to access route" } }
+        litellm.state.groups = {
+          data: [
+            group("stub-chat", {
+              max_input_tokens: 32_768,
+              input_cost_per_token: 0.000001,
+              output_cost_per_token: 0.000002,
+              supports_vision: true,
+              supports_function_calling: true,
+              supports_reasoning: true,
+              supported_reasoning_efforts: ["low", "high", "max"],
+            }),
+            group("bare-custom"),
+            group("claude-sonnet"),
+            group("embedder", { mode: "embedding" }),
+          ],
+        }
+        yield* configure({
+          litellm: {
+            package: "@opencode/ai/providers/openai-compatible",
+            settings: { baseURL: litellm.origin, apiKey: "sk-key" },
+            models: { "claude-sonnet": {} },
+          },
+        })
+        yield* install()
+        yield* installConfig()
+
+        const chat = yield* discoveredModel("stub-chat")
+        expect(chat).toMatchObject({
+          capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+          limit: { context: 32_768 },
+          cost: [{ input: 1, output: 2, cache: { read: 1, write: 1 } }],
+        })
+        expect(chat?.variants.map((variant): string => variant.id)).toEqual(["low", "high", "max"])
+        expect(litellm.state.requests.map((request) => request.path)).toEqual(["/v1/model/info", "/model_group/info"])
+        // Without anyone's word on a model, tools and images stay off; a hand-written model keeps its own.
+        expect(yield* discoveredModel("bare-custom")).toMatchObject({ capabilities: { tools: false, input: ["text"] } })
+        expect((yield* models.get(providerID, Model.ID.make("claude-sonnet")))?.capabilities).toEqual(
+          Model.Capabilities.default(),
+        )
+        expect(yield* modelIDs).toEqual(["bare-custom", "claude-sonnet", "stub-chat"])
       }),
     ),
   )
